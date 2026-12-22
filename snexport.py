@@ -15,7 +15,6 @@ Run `python3 snexport.py --help` or see README.md for full instructions.
 """
 import argparse
 import hashlib
-import io
 import json
 import re
 import shutil
@@ -24,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -150,31 +150,38 @@ def read_index(storage_sqlite: Path):
 # Note -> .sdocx
 # ---------------------------------------------------------------------------
 
-def zip_note_folder(note_dir: Path) -> bytes:
+def zip_note_folder(note_dir: Path, dest: Path) -> None:
     """Zips a wdoc/<uuid> folder's contents, uncompressed -- this is byte-
     identical in structure to what Samsung Notes' own 'Save as file ->
     Samsung Notes file' produces for the files it actually uses (verified by
     SHA-256-matching the rendered PDF of a real export against this)."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
-        for path in sorted(note_dir.rglob("*")):
-            if path.is_file():
-                zf.write(path, arcname=str(path.relative_to(note_dir)))
-    return buf.getvalue()
+    part = dest.with_name(f".{note_dir.name}.part")
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_STORED) as zf:
+            for path in sorted(note_dir.rglob("*")):
+                if path.is_file():
+                    zf.write(path, arcname=str(path.relative_to(note_dir)))
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
 
 
-def extract_embedded_pdfs(sdocx_bytes: bytes):
+def extract_embedded_pdfs(sdocx_path: Path, target_dir: Path, final_name: str):
     """Samsung Notes' "Import PDF" feature keeps the original PDF verbatim in
     media/, used as a page background. sdocx-cli doesn't render that
     background yet (pages come out blank except for any hand-drawn ink on
     top), so pull the original PDF(s) out directly -- that's the faithful
     visual copy for these notes, not the renderer's output."""
-    pdfs = []
-    with zipfile.ZipFile(io.BytesIO(sdocx_bytes)) as zf:
-        for name in zf.namelist():
-            if name.lower().startswith("media/") and name.lower().endswith(".pdf"):
-                pdfs.append((name, zf.read(name)))
-    return pdfs
+    written = []
+    with zipfile.ZipFile(sdocx_path) as zf:
+        names = [n for n in zf.namelist() if n.lower().startswith("media/") and n.lower().endswith(".pdf")]
+        for i, name in enumerate(names, start=1):
+            label = "(imported PDF)" if len(names) == 1 else f"(imported PDF {i})"
+            src_path = target_dir / f"{final_name} {label}.pdf"
+            with zf.open(name) as src, src_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+            written.append(src_path)
+    return written
 
 
 def sanitize(name: str) -> str:
@@ -187,12 +194,46 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # export
 # ---------------------------------------------------------------------------
 
+def export_note(note_dir, entry, target_dir, final_name, output_root, sdocx_cli, skip_pdf):
+    """Exports one note. Runs in a worker thread, so it touches only its own files."""
+    sdocx_path = target_dir / f"{final_name}.sdocx"
+    try:
+        zip_note_folder(note_dir, sdocx_path)
+        entry["sdocx_file"] = str(sdocx_path.relative_to(output_root))
+        entry["sdocx_sha256"] = sha256_file(sdocx_path)
+
+        sources = extract_embedded_pdfs(sdocx_path, target_dir, final_name)
+        if sources:
+            entry["source_pdfs"] = [str(p.relative_to(output_root)) for p in sources]
+
+        if not skip_pdf:
+            pdf_path = target_dir / f"{final_name}.pdf"
+            result = subprocess.run([sdocx_cli, str(sdocx_path), "-o", str(pdf_path)], capture_output=True, text=True)
+            if result.returncode == 0 and pdf_path.exists():
+                entry["pdf_file"] = str(pdf_path.relative_to(output_root))
+                entry["pdf_sha256"] = sha256_file(pdf_path)
+            else:
+                # The .sdocx is already safely written, so this is not a lost note.
+                entry["pdf_error"] = result.stderr.strip()[-2000:]
+    except Exception as e:
+        entry["stderr"] = f"failed to export note: {e}"
+        return entry, False
+    return entry, True
+
 def cmd_export(args):
-    sdocx_cli = find_sdocx_cli()
+    sdocx_cli = None if args.skip_pdf else find_sdocx_cli()
     local_state = resolve_local_state(args.local_state)
     wdoc_dir = local_state / "wdoc"
     storage_sqlite = local_state / "Storage.sqlite"
@@ -219,13 +260,19 @@ def cmd_export(args):
         except Exception:
             pass
     done_ids = {n["id"] for n in manifest["notes"]} if not args.force else set()
+    # Rebuilt on every run, otherwise resuming counts the same notes again.
+    manifest["skipped_locked"], manifest["skipped_deleted"] = [], []
 
+    # Lowercased because macOS treats "Notes" and "notes" as the same file.
     used_names = {}
+    for n in manifest["notes"]:
+        used_names.setdefault(str(Path(n["sdocx_file"]).parent).lower(), set()).add(Path(n["sdocx_file"]).stem.lower())
     note_dirs = sorted(p for p in wdoc_dir.iterdir() if p.is_dir())
     print(f"Found {len(note_dirs)} note folder(s) in {wdoc_dir}")
     if done_ids:
         print(f"Resuming: {len(done_ids)} already exported (use --force to redo everything).")
 
+    tasks = []
     for note_dir in note_dirs:
         uuid = note_dir.name
         if uuid in done_ids:
@@ -243,64 +290,40 @@ def cmd_export(args):
         target_dir = archive_dir / folder_path if folder_path else archive_dir
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        # Names are assigned here, before the workers start, so no two can collide.
         base_name = sanitize(meta["title"] or uuid)
-        key = str(target_dir)
-        used_names.setdefault(key, set())
+        taken = used_names.setdefault(str(target_dir.relative_to(output_root)).lower(), set())
         final_name = base_name
-        if final_name in used_names[key]:
+        if final_name.lower() in taken:
             final_name = f"{base_name} ({uuid[:8]})"
-        used_names[key].add(final_name)
+        if final_name.lower() in taken:
+            final_name = f"{base_name} ({uuid})"
+        taken.add(final_name.lower())
 
         entry = {"id": uuid, "title": meta["title"], "folder": folder_path, "locked": meta["locked"]}
+        tasks.append((note_dir, entry, target_dir, final_name, output_root, sdocx_cli, args.skip_pdf))
 
-        try:
-            sdocx_bytes = zip_note_folder(note_dir)
-        except Exception as e:
-            entry["stderr"] = f"failed to zip note folder: {e}"
-            manifest["errors"].append(entry)
-            print(f"  FAIL {uuid}: couldn't zip note folder ({e})")
-            continue
-
-        sdocx_path = target_dir / f"{final_name}.sdocx"
-        sdocx_path.write_bytes(sdocx_bytes)
-        entry["sdocx_file"] = str(sdocx_path.relative_to(output_root))
-        entry["sdocx_sha256"] = sha256_bytes(sdocx_bytes)
-
-        embedded_pdfs = extract_embedded_pdfs(sdocx_bytes)
-        if embedded_pdfs:
-            entry["source_pdfs"] = []
-            suffix = "" if len(embedded_pdfs) == 1 else None
-            for i, (_, data) in enumerate(embedded_pdfs, start=1):
-                label = "(imported PDF)" if suffix == "" else f"(imported PDF {i})"
-                src_path = target_dir / f"{final_name} {label}.pdf"
-                src_path.write_bytes(data)
-                entry["source_pdfs"].append(str(src_path.relative_to(output_root)))
-            print(f"       + extracted {len(embedded_pdfs)} original imported PDF(s)")
-
-        if not args.skip_pdf:
-            pdf_path = target_dir / f"{final_name}.pdf"
-            cmd = [sdocx_cli, str(sdocx_path), "-o", str(pdf_path)]
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode == 0 and pdf_path.exists():
-                entry["pdf_file"] = str(pdf_path.relative_to(output_root))
-                entry["pdf_sha256"] = sha256_bytes(pdf_path.read_bytes())
+    print(f"Exporting {len(tasks)} note(s), {args.jobs} at a time ...")
+    pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
+    try:
+        futures = {pool.submit(export_note, *t): t[3] for t in tasks}
+        for count, future in enumerate(as_completed(futures), start=1):
+            entry, ok = future.result()
+            where = f"[{count}/{len(tasks)}] {entry['folder'] or '(root)'}/{futures[future]}"
+            if not ok:
+                manifest["errors"].append(entry)
+                print(f"  FAIL {where}: {entry['stderr']}")
+                continue
+            if "pdf_error" in entry:
+                manifest.setdefault("pdf_only_errors", []).append(entry["id"])
+                print(f"  OK (sdocx only, PDF render failed) {where}: {entry['pdf_error'][:150]}")
             else:
-                # The .sdocx (your real, editable data) is already safely
-                # written above -- a PDF render failure (e.g. sdocx-cli's
-                # ~512MB single-entry limit on a huge imported PDF, or a
-                # malformed embedded image) shouldn't make this look like a
-                # lost note. Record it as sdocx-only, not a hard failure.
-                entry["pdf_error"] = result.stderr.strip()[-2000:]
-                manifest["pdf_only_errors"] = manifest.get("pdf_only_errors", [])
-                manifest["pdf_only_errors"].append(entry["id"])
-                print(f"  OK (sdocx only, PDF render failed) {folder_path or '(root)'}/{final_name}: {entry['pdf_error'][:150]}")
-
-        manifest["notes"].append(entry)
-        if "pdf_file" in entry:
-            print(f"  OK   {folder_path or '(root)'}/{final_name}")
-
-        # Save progress as we go, so a Ctrl+C or crash doesn't lose work.
-        manifest_path.write_text(json.dumps(manifest, indent=2))
+                print(f"  OK   {where}")
+            manifest["notes"].append(entry)
+            # Save progress as we go, so a Ctrl+C or crash doesn't lose work.
+            manifest_path.write_text(json.dumps(manifest, indent=2))
+    finally:
+        pool.shutdown(cancel_futures=True)
 
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
@@ -434,6 +457,7 @@ def main():
     p_export.add_argument("--include-locked", action="store_true", help="also attempt locked notes (content stays encrypted)")
     p_export.add_argument("--skip-pdf", action="store_true", help="only write .sdocx, skip PDF rendering (faster)")
     p_export.add_argument("--force", action="store_true", help="re-export everything, ignoring previous progress")
+    p_export.add_argument("--jobs", type=int, default=6, help="notes to export at the same time (default: 6)")
     p_export.set_defaults(func=cmd_export)
 
     p_list = sub.add_parser("list", parents=[common_ls], help="List notes without exporting anything (dry run)")

@@ -1,5 +1,5 @@
 # Your actual notes -- never commit these to a public repo.
-/output/
+/output*/
 /validation/
 /samsung_notes_export.zip
 /*.sdocx

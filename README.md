@@ -209,7 +209,7 @@ Mhemd139/Samsung_Notes.
 
 ```
 snexport.py list    [--local-state PATH]
-snexport.py export  [--local-state PATH] --output DIR [--include-locked] [--skip-pdf] [--force]
+snexport.py export  [--local-state PATH] --output DIR [--include-locked] [--skip-pdf] [--force] [--jobs N]
 snexport.py verify  --output DIR
 ```
 
@@ -219,7 +219,8 @@ snexport.py verify  --output DIR
   **resumes** from `manifest.json` (skips notes already exported). Use
   `--force` to redo everything. Use `--skip-pdf` to skip `sdocx-cli`'s
   quick (often-wrong) per-note PDF — recommended, see [Quick
-  start](#quick-start).
+  start](#quick-start). Notes are exported 6 at a time; change that with
+  `--jobs N`.
 - **`verify`** — re-hashes every exported `.sdocx` and checks every `.pdf`
   exists and is non-empty. **Run this before deleting or disabling anything
   on the Samsung side.**
